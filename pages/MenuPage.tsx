@@ -1,0 +1,777 @@
+
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Card } from '../components/ui/Card';
+import { useAppContext } from '../contexts/AppContext';
+import { formatCurrency } from '../utils';
+import { PlusCircle, Upload, X, Edit, Trash2, ArrowUp, ArrowDown, RotateCcw, Sparkles, Loader2, Save, FileText, RefreshCw } from 'lucide-react';
+import { UserRole, MenuItem, MenuCategory, Ingredient, RecipeItem, IngredientCategory } from '../types';
+import { generateMenuDescription } from '../services/ai';
+import { api } from '../services/api';
+
+const ToggleSwitch: React.FC<{ checked: boolean; onChange: (checked: boolean) => void; disabled?: boolean }> = ({ checked, onChange, disabled = false }) => {
+    return (
+        <label className={`relative inline-flex items-center ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
+            <input type="checkbox" checked={checked} onChange={(e) => !disabled && onChange(e.target.checked)} className="sr-only peer" disabled={disabled} />
+            <div className={`w-11 h-6 bg-gray-200 dark:bg-gray-700 rounded-full peer peer-focus:ring-2 peer-focus:ring-orange-300 dark:peer-focus:ring-orange-800 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-orange-500 ${disabled ? 'opacity-50' : ''}`}></div>
+        </label>
+    );
+};
+
+// Helper to sort categories flat list into a tree
+const buildCategoryTree = (categories: MenuCategory[]) => {
+    const rootCategories = categories.filter(c => !c.parent_id).sort((a, b) => a.orden - b.orden);
+
+    const getChildren = (parentId: string): any[] => {
+        return categories
+            .filter(c => c.parent_id === parentId)
+            .sort((a, b) => a.orden - b.orden)
+            .map(c => ({ ...c, children: getChildren(c.id) }));
+    };
+
+    return rootCategories.map(c => ({ ...c, children: getChildren(c.id) }));
+};
+
+// Helper to get all descendant IDs for filtering items
+const getDescendantIds = (categoryId: string, allCategories: MenuCategory[]): string[] => {
+    const children = allCategories.filter(c => c.parent_id === categoryId);
+    let ids = [categoryId];
+    for (const child of children) {
+        ids = [...ids, ...getDescendantIds(child.id, allCategories)];
+    }
+    return ids;
+};
+
+const MenuItemModal: React.FC<{
+    item: MenuItem | null;
+    categories: MenuCategory[];
+    onClose: () => void;
+    onSave: (itemData: Omit<MenuItem, 'id' | 'restaurant_id' | 'coste' | 'stock_actual'> | MenuItem) => void;
+}> = ({ item, categories, onClose, onSave }) => {
+    const { ingredients, processedMenuItems, showToast } = useAppContext();
+    const [isGenerating, setIsGenerating] = useState(false);
+    const formRef = useRef<HTMLFormElement>(null);
+    const [formData, setFormData] = useState({
+        nombre: '',
+        descripcion: '',
+        category_id: categories[0]?.id || '',
+        precio_base: 0,
+        receta: [] as RecipeItem[],
+        img_url: '',
+        etiquetas: [] as string[],
+        disponible: true,
+        tiempo_preparacion_min: 10,
+        permite_venta_sin_stock: false,
+        unit: 'unidad',
+        stock_min: 0,
+        coste: 0,
+        stock_actual: 0
+    });
+
+    const drinksCategoryId = useMemo(() => {
+        // Heuristic: find a root category named "Bebidas"
+        return categories.find(c => c.nombre.toLowerCase() === 'bebidas' && !c.parent_id)?.id;
+    }, [categories]);
+
+    useEffect(() => {
+        if (item) {
+            setFormData({
+                nombre: item.nombre,
+                descripcion: item.descripcion,
+                category_id: item.category_id,
+                precio_base: item.precio_base,
+                receta: item.receta || [],
+                img_url: item.img_url,
+                etiquetas: item.etiquetas,
+                disponible: item.disponible,
+                tiempo_preparacion_min: item.tiempo_preparacion_min,
+                permite_venta_sin_stock: item.permite_venta_sin_stock,
+                unit: item.unit || 'unidad',
+                stock_min: item.stock_min || 0,
+                coste: item.coste || 0,
+                stock_actual: item.stock_actual || 0
+            });
+        }
+    }, [item]);
+
+    // Build tree for select options
+    const categoryTree = useMemo(() => buildCategoryTree(categories), [categories]);
+
+    // Recursive render for select options
+    const renderCategoryOptions = (cats: any[], depth = 0) => {
+        return cats.map(cat => (
+            <React.Fragment key={cat.id}>
+                <option value={cat.id}>
+                    {'\u00A0'.repeat(depth * 4)}{cat.nombre}
+                </option>
+                {cat.children && renderCategoryOptions(cat.children, depth + 1)}
+            </React.Fragment>
+        ));
+    };
+
+    // Effect to clean up recipe if category changes
+    // Effect to clean up recipe if category changes
+    // REMOVED: Logic that filtered recipe items based on category.
+    // We now allow ANY product to be an ingredient for ANY other product.
+
+    const availableIngredients = useMemo(() => {
+        // Allow any item to be an ingredient, except the item itself
+        return processedMenuItems.filter(i => i.id !== item?.id);
+    }, [processedMenuItems, item]);
+
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+        const { name, value, type } = e.target;
+
+        if (type === 'checkbox') {
+            const checked = (e.target as HTMLInputElement).checked;
+            setFormData(prev => ({ ...prev, [name]: checked }));
+        } else {
+            if (['precio_base', 'tiempo_preparacion_min', 'coste', 'stock_actual', 'stock_min'].includes(name)) {
+                const numValue = value === '' ? null : Number(value);
+                const finalValue = numValue !== null ? Math.max(0, numValue) : null;
+                setFormData(prev => ({ ...prev, [name]: finalValue }));
+            } else {
+                setFormData(prev => ({ ...prev, [name]: value }));
+            }
+        }
+    };
+
+    const handleRecipeChange = (index: number, field: keyof RecipeItem, value: string) => {
+        const newReceta = [...formData.receta];
+        const numValue = parseFloat(value);
+        newReceta[index] = {
+            ...newReceta[index],
+            [field]: field === 'cantidad' ? (isNaN(numValue) ? 0 : numValue) : value,
+        };
+        setFormData(prev => ({ ...prev, receta: newReceta }));
+    };
+
+    const addRecipeItem = () => {
+        if (availableIngredients.length > 0) {
+            setFormData(prev => ({
+                ...prev,
+                receta: [...prev.receta, { ingredient_id: availableIngredients[0].id, cantidad: 0 }],
+            }));
+        }
+    };
+
+    const removeRecipeItem = (index: number) => {
+        setFormData(prev => ({
+            ...prev,
+            receta: prev.receta.filter((_, i) => i !== index),
+        }));
+    };
+
+    const calculatedCost = useMemo(() => {
+        if (formData.receta.length === 0) return formData.coste;
+        const itemsMap = new Map<string, MenuItem>(processedMenuItems.map(i => [i.id, i]));
+        return formData.receta.reduce((total, recipeItem) => {
+            const ingredientItem = itemsMap.get(recipeItem.ingredient_id);
+            return total + (ingredientItem ? (ingredientItem.coste || 0) * recipeItem.cantidad : 0);
+        }, 0);
+    }, [formData.receta, processedMenuItems, formData.coste]);
+
+    const margin = formData.precio_base > 0 ? ((formData.precio_base - calculatedCost) / formData.precio_base) * 100 : 0;
+
+    const handleTagsChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        setFormData(prev => ({
+            ...prev,
+            etiquetas: e.target.value.split(',').map(tag => tag.trim()).filter(Boolean)
+        }));
+    };
+
+    const handleGenerateDescription = async () => {
+        if (!formData.nombre) {
+            showToast("Ingresa un nombre para el producto.", "error");
+            return;
+        }
+
+        setIsGenerating(true);
+        const ingredientNames = formData.receta
+            .map(r => processedMenuItems.find(i => i.id === r.ingredient_id)?.nombre || '')
+            .filter(Boolean);
+
+        const desc = await generateMenuDescription(formData.nombre, ingredientNames);
+        if (desc) {
+            setFormData(prev => ({ ...prev, descripcion: desc }));
+            showToast("¡Descripción generada con IA!", "success");
+        } else {
+            showToast("No se pudo generar la descripción. Intenta de nuevo.", "error");
+        }
+        setIsGenerating(false);
+    };
+
+    const handleSubmit = (e: React.FormEvent) => {
+        e.preventDefault();
+
+        const normalizedName = formData.nombre.trim().toLowerCase();
+        if (!normalizedName) {
+            showToast('El nombre del producto no puede estar vacío.', 'error');
+            return;
+        }
+
+        const isDuplicate = processedMenuItems.some(
+            menuItem => menuItem.nombre.trim().toLowerCase() === normalizedName && menuItem.id !== item?.id
+        );
+
+        if (isDuplicate) {
+            showToast('Ya existe un producto con este nombre.', 'error');
+            return;
+        }
+
+        const dataToSave = {
+            ...formData,
+            coste: formData.coste ?? 0,
+            stock_actual: formData.stock_actual // Allow null for "Ilimitado"
+        };
+        if (item) {
+            onSave({ ...item, ...dataToSave });
+        } else {
+            onSave(dataToSave);
+        }
+    };
+
+    const inputClasses = "mt-1 block w-full px-3 py-2 text-sm bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:outline-none focus:ring-orange-500 focus:border-orange-500";
+
+    return (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+                <form ref={formRef} onSubmit={handleSubmit} className="flex flex-col h-full">
+                    <div className="p-4 border-b dark:border-gray-700 flex justify-between items-center">
+                        <h3 className="font-semibold text-lg">{item ? 'Editar Producto' : 'Crear Producto'}</h3>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={(e) => {
+                                    e.preventDefault();
+                                    formRef.current?.requestSubmit();
+                                }}
+                                className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white text-xs font-bold rounded hover:bg-green-700 shadow-sm transition-colors"
+                            >
+                                <Save className="h-3 w-3" /> Guardar
+                            </button>
+                            <button type="button" onClick={onClose} className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700"><X className="h-4 w-4" /></button>
+                        </div>
+                    </div>
+                    <div className="p-6 space-y-4 overflow-y-auto">
+                        <div>
+                            <label htmlFor="nombre" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Nombre del Producto</label>
+                            <input type="text" name="nombre" value={formData.nombre} onChange={handleChange} required className={inputClasses} />
+                        </div>
+                        <div>
+                            <div className="flex justify-between items-center mb-1">
+                                <label htmlFor="descripcion" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Descripción</label>
+                                <button
+                                    type="button"
+                                    onClick={handleGenerateDescription}
+                                    disabled={isGenerating}
+                                    className="flex items-center text-xs font-semibold text-purple-600 dark:text-purple-400 hover:text-purple-800 disabled:opacity-50"
+                                >
+                                    {isGenerating ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Sparkles className="h-3 w-3 mr-1" />}
+                                    {isGenerating ? 'Generando...' : 'Mejorar con IA'}
+                                </button>
+                            </div>
+                            <textarea name="descripcion" value={formData.descripcion} onChange={handleChange} rows={3} className={inputClasses}></textarea>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                                <label htmlFor="category_id" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Categoría</label>
+                                <select name="category_id" value={formData.category_id} onChange={handleChange} className={inputClasses}>
+                                    {categories.length === 0 && <option value="" disabled>Crea una categoría primero</option>}
+                                    {renderCategoryOptions(categoryTree)}
+                                </select>
+                            </div>
+                            <div>
+                                <label htmlFor="precio_base" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Precio Venta</label>
+                                <input type="number" name="precio_base" value={formData.precio_base} onChange={handleChange} required min="0" step="0.01" className={inputClasses} />
+                                <div className="flex justify-between text-xs mt-1 px-1">
+                                    <span className="text-gray-500 dark:text-gray-400">Costo: {formatCurrency(calculatedCost)}</span>
+                                    <span className={`font-medium ${margin < 0 ? 'text-red-500' : margin < 50 ? 'text-yellow-600 dark:text-yellow-400' : 'text-green-600 dark:text-green-400'}`}>
+                                        Margen: {margin.toFixed(1)}%
+                                    </span>
+                                </div>
+                                {calculatedCost > 0 && (
+                                    <div className="text-xs text-blue-600 dark:text-blue-400 mt-1">
+                                        Sugerido (70%): {formatCurrency(calculatedCost / 0.3)}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                                <label htmlFor="coste" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Costo Unitario</label>
+                                <div className="flex gap-2">
+                                    <input
+                                        type="number"
+                                        name="coste"
+                                        value={formData.coste}
+                                        onChange={handleChange}
+                                        min="0"
+                                        step="0.01"
+                                        className={inputClasses}
+                                        placeholder="0.00"
+                                    />
+                                    {formData.receta.length > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setFormData(prev => ({ ...prev, coste: calculatedCost }))}
+                                            className="px-2 py-1 text-xs bg-gray-100 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-200 dark:hover:bg-gray-600 whitespace-nowrap"
+                                            title={`Aplicar costo calculado de la receta (${formatCurrency(calculatedCost)})`}
+                                        >
+                                            Usar Receta: {formatCurrency(calculatedCost)}
+                                        </button>
+                                    )}
+                                </div>
+                                {formData.receta.length > 0 && <p className="text-xs text-gray-500 mt-1">Costo sugerido por receta: {formatCurrency(calculatedCost)}</p>}
+                            </div>
+                            <div>
+                                <label htmlFor="stock_actual" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Stock Actual</label>
+                                <input
+                                    type="number"
+                                    name="stock_actual"
+                                    value={formData.stock_actual}
+                                    onChange={handleChange}
+                                    min="0"
+                                    className={inputClasses}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="pt-4 border-t dark:border-gray-700">
+                            <div className="flex justify-between items-center mb-2">
+                                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Receta / Ingredientes</label>
+                                <span className="text-sm font-bold">Costo Total: {formatCurrency(calculatedCost)}</span>
+                            </div>
+                            <div className="space-y-2 max-h-40 overflow-y-auto pr-2">
+                                {formData.receta.map((recipeItem, index) => {
+                                    const ing = processedMenuItems.find(i => i.id === recipeItem.ingredient_id);
+                                    return (
+                                        <div key={index} className="flex items-center gap-2 p-2 bg-gray-50 dark:bg-gray-700/50 rounded-md">
+                                            <select
+                                                value={recipeItem.ingredient_id}
+                                                onChange={(e) => handleRecipeChange(index, 'ingredient_id', e.target.value)}
+                                                className="flex-1 min-w-0 px-2 py-1 text-sm bg-white dark:bg-gray-600 border border-gray-300 dark:border-gray-500 rounded-md"
+                                            >
+                                                {availableIngredients.map(ing => <option key={ing.id} value={ing.id}>{ing.nombre}</option>)}
+                                            </select>
+                                            <input
+                                                type="number"
+                                                value={recipeItem.cantidad}
+                                                onChange={(e) => handleRecipeChange(index, 'cantidad', e.target.value)}
+                                                min="0"
+                                                step="0.01"
+                                                placeholder="Cant."
+                                                className="w-20 px-2 py-1 text-sm bg-white dark:bg-gray-600 border border-gray-300 dark:border-gray-500 rounded-md text-center"
+                                            />
+                                            <div className="w-24 flex flex-col text-xs">
+                                                <span className="text-gray-500 dark:text-gray-400 font-medium">
+                                                    {ing?.unit || 'u.'}
+                                                </span>
+                                                {ing && (
+                                                    <span className={`${(ing.stock_actual || 0) <= (ing.stock_min || 0) ? 'text-red-500 font-bold' : 'text-green-600'}`}>
+                                                        Stock: {ing.stock_actual ?? '-'}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <button type="button" onClick={() => removeRecipeItem(index)} className="p-1 text-red-500 hover:text-red-700 rounded-full hover:bg-red-50 dark:hover:bg-red-900/20"><Trash2 className="h-4 w-4" /></button>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            <button type="button" onClick={addRecipeItem} disabled={availableIngredients.length === 0} className="mt-2 text-sm text-orange-600 hover:text-orange-800 disabled:text-gray-400 disabled:cursor-not-allowed">
+                                + Añadir Ingrediente
+                            </button>
+                            {availableIngredients.length === 0 && (
+                                <p className="text-xs text-red-500 mt-1">
+                                    No hay ingredientes disponibles para esta categoría.
+                                </p>
+                            )}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <div>
+                                <label htmlFor="tiempo_preparacion_min" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Tiempo Prep. (min)</label>
+                                <input type="number" name="tiempo_preparacion_min" value={formData.tiempo_preparacion_min} onChange={handleChange} min="0" className={inputClasses} />
+                            </div>
+                            <div>
+                                <label htmlFor="unit" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Unidad</label>
+                                <select name="unit" value={formData.unit} onChange={handleChange} className={inputClasses}>
+                                    <option value="unidad">Unidad</option>
+                                    <option value="gr">Gramos (gr)</option>
+                                    <option value="ml">Mililitros (ml)</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label htmlFor="stock_min" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Stock Mínimo</label>
+                                <input type="number" name="stock_min" value={formData.stock_min} onChange={handleChange} min="0" className={inputClasses} />
+                            </div>
+                        </div>
+                        <div>
+                            <label htmlFor="img_url" className="block text-sm font-medium text-gray-700 dark:text-gray-300">URL de la Imagen</label>
+                            <input type="text" name="img_url" value={formData.img_url} onChange={handleChange} className={inputClasses} placeholder="https://ejemplo.com/imagen.jpg" />
+                        </div>
+                        <div>
+                            <label htmlFor="etiquetas" className="block text-sm font-medium text-gray-700 dark:text-gray-300">Etiquetas (separadas por coma)</label>
+                            <input type="text" name="etiquetas" value={formData.etiquetas.join(', ')} onChange={handleTagsChange} className={inputClasses} placeholder="vegano, sin gluten, picante" />
+                        </div>
+                        <div className="flex items-center gap-4">
+                            <label htmlFor="permite_venta_sin_stock" className="text-sm font-medium text-gray-700 dark:text-gray-300">¿Vender sin stock?</label>
+                            <input type="checkbox" name="permite_venta_sin_stock" checked={formData.permite_venta_sin_stock} onChange={handleChange} className="h-4 w-4 text-orange-600 border-gray-300 rounded focus:ring-orange-500" />
+                        </div>
+                        <div className="flex items-center justify-between pt-2">
+                            <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Disponible para la venta</label>
+                            <ToggleSwitch checked={formData.disponible} onChange={(checked) => setFormData(p => ({ ...p, disponible: checked }))} />
+                        </div>
+                    </div>
+                    <div className="px-6 py-3 bg-gray-50 dark:bg-gray-700/50 text-right mt-auto">
+                        <button type="submit" className="px-4 py-2 text-sm font-semibold text-white bg-orange-500 rounded-lg hover:bg-orange-600">
+                            {item ? 'Guardar Cambios' : 'Crear Producto'}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    );
+};
+
+const DeleteConfirmModal: React.FC<{
+    item: MenuItem;
+    onClose: () => void;
+    onConfirm: () => void;
+}> = ({ item, onClose, onConfirm }) => {
+    return (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl w-full max-w-sm" onClick={(e) => e.stopPropagation()}>
+                <div className="p-6 text-center">
+                    <Trash2 className="h-12 w-12 text-red-500 mx-auto mb-4" />
+                    <h3 className="font-semibold text-lg mb-2">Eliminar Producto</h3>
+                    <p className="text-sm text-gray-500 dark:text-gray-400 mb-6">
+                        ¿Seguro que quieres eliminar "<strong>{item.nombre}</strong>"? No se podrá añadir a nuevos pedidos, pero se mantendrá en los reportes de ventas antiguos.
+                    </p>
+                    <div className="flex gap-4">
+                        <button onClick={onClose} className="w-full py-2 border rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700">
+                            Cancelar
+                        </button>
+                        <button onClick={onConfirm} className="w-full py-2 bg-red-500 text-white rounded-lg hover:bg-red-600">
+                            Sí, eliminar
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+
+
+
+const MenuPrintModal: React.FC<{
+    items: MenuItem[];
+    categories: MenuCategory[];
+    onClose: () => void;
+}> = ({ items, categories, onClose }) => {
+    const rootCategories = categories.filter(c => !c.parent_id).sort((a, b) => a.orden - b.orden);
+
+    const getItemsForCategory = (catId: string) => {
+        const childCats = categories.filter(c => c.parent_id === catId).map(c => c.id);
+        const allCatIds = [catId, ...childCats];
+        return items.filter(i => allCatIds.includes(i.category_id) && i.disponible && !i.is_deleted);
+    };
+
+    return (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4" onClick={onClose}>
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+                <div className="p-4 border-b dark:border-gray-700 flex justify-between items-center">
+                    <h3 className="font-semibold text-lg">Vista Previa de Carta</h3>
+                    <div className="flex gap-2">
+                        <button onClick={() => window.print()} className="px-3 py-1 bg-blue-600 text-white rounded hover:bg-blue-700 text-sm">Imprimir</button>
+                        <button onClick={onClose} className="p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700"><X className="h-4 w-4" /></button>
+                    </div>
+                </div>
+                <div className="p-8 overflow-y-auto bg-white text-gray-900 font-serif">
+                    <div className="text-center mb-8">
+                        <h1 className="text-4xl font-bold mb-2">MENÚ PRINCIPAL</h1>
+                        <div className="w-24 h-1 bg-gray-800 mx-auto"></div>
+                    </div>
+
+                    <div className="space-y-8">
+                        {rootCategories.map(cat => {
+                            const catItems = getItemsForCategory(cat.id);
+                            if (catItems.length === 0) return null;
+
+                            return (
+                                <div key={cat.id}>
+                                    <h2 className="text-2xl font-bold border-b-2 border-gray-300 mb-4 pb-1 uppercase tracking-wider">{cat.nombre}</h2>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-6">
+                                        {catItems.map(item => (
+                                            <div key={item.id} className="mb-2">
+                                                <div className="flex justify-between items-baseline mb-1">
+                                                    <h3 className="text-lg font-bold">{item.nombre}</h3>
+                                                    <span className="text-lg font-semibold">{formatCurrency(item.precio_base)}</span>
+                                                </div>
+                                                <p className="text-gray-600 text-sm italic mb-1">{item.descripcion}</p>
+                                                <div className="text-xs text-gray-400 print:hidden">
+                                                    Costo: {formatCurrency(item.coste || 0)} | Margen: {item.precio_base > 0 ? (((item.precio_base - (item.coste || 0)) / item.precio_base) * 100).toFixed(0) : 0}%
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+export const MenuPage: React.FC = () => {
+    const { allItemsForDisplay, categories, user, updateMenuItem, createMenuItem, deleteMenuItem, restoreMenuItem } = useAppContext();
+    const [activeRootCategory, setActiveRootCategory] = useState<string>('all');
+    const [activeSubFilter, setActiveSubFilter] = useState<string | null>(null);
+
+    const [isModalOpen, setIsModalOpen] = useState(false);
+    const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+    const [editingItem, setEditingItem] = useState<MenuItem | null>(null);
+    const [itemToDelete, setItemToDelete] = useState<MenuItem | null>(null);
+    const [isRecalculating, setIsRecalculating] = useState(false);
+
+    const canEdit = user && [UserRole.ADMIN, UserRole.GERENTE].includes(user.rol);
+
+    const rootCategories = useMemo(() => categories.filter(c => !c.parent_id).sort((a, b) => a.orden - b.orden), [categories]);
+
+    useEffect(() => {
+        if (activeRootCategory !== 'all' && !rootCategories.find(c => c.id === activeRootCategory)) {
+            setActiveRootCategory('all');
+        }
+    }, [rootCategories, activeRootCategory]);
+
+    // Get subcategories for the active root to display as chips
+    const subCategories = useMemo(() => {
+        if (activeRootCategory === 'all') return [];
+        return categories.filter(c => c.parent_id === activeRootCategory).sort((a, b) => a.orden - b.orden);
+    }, [categories, activeRootCategory]);
+
+    const filteredItems = useMemo(() => {
+        let items = allItemsForDisplay;
+
+        if (activeRootCategory !== 'all') {
+            // Get all descendents of the root
+            const allowedCategoryIds = getDescendantIds(activeRootCategory, categories);
+            items = items.filter(item => allowedCategoryIds.includes(item.category_id));
+        }
+
+        if (activeSubFilter) {
+            const allowedSubIds = getDescendantIds(activeSubFilter, categories);
+            items = items.filter(item => allowedSubIds.includes(item.category_id));
+        }
+
+        return items;
+    }, [allItemsForDisplay, activeRootCategory, activeSubFilter, categories]);
+
+    const handleRootTabClick = (id: string) => {
+        setActiveRootCategory(id);
+        setActiveSubFilter(null); // Reset sub filter when changing root
+    };
+
+    const handleAvailabilityToggle = (item: MenuItem, disponible: boolean) => {
+        updateMenuItem({ ...item, disponible });
+    };
+
+    const handleCreate = () => {
+        setEditingItem(null);
+        setIsModalOpen(true);
+    };
+
+    const handleEdit = (item: MenuItem) => {
+        setEditingItem(item);
+        setIsModalOpen(true);
+    };
+
+    const handleDelete = (item: MenuItem) => {
+        setItemToDelete(item);
+    };
+
+    const handleConfirmDelete = () => {
+        if (itemToDelete) {
+            deleteMenuItem(itemToDelete.id);
+            setItemToDelete(null);
+        }
+    };
+
+    const handleRestore = (item: MenuItem) => {
+        restoreMenuItem(item.id);
+    };
+
+    const handleSave = async (itemData: Omit<MenuItem, 'id' | 'restaurant_id' | 'coste' | 'stock_actual'> | MenuItem) => {
+        if ('id' in itemData) {
+            await updateMenuItem(itemData);
+        } else {
+            await createMenuItem(itemData);
+        }
+        setIsModalOpen(false);
+        setEditingItem(null);
+    };
+
+
+    const handleRecalculateCosts = async () => {
+        if (!user?.restaurant_id) return;
+        setIsRecalculating(true);
+        try {
+            await api.recalculateRecipeCosts(user.restaurant_id);
+            alert("Costos recalculados correctamente. Por favor recarga la página para ver los cambios actualizados.");
+        } catch (error) {
+            console.error(error);
+            alert("Error al recalcular costos");
+        } finally {
+            setIsRecalculating(false);
+        }
+    };
+
+    return (
+        <div className="space-y-6">
+            <div className="flex flex-wrap justify-between items-center gap-4">
+                <h1 className="text-3xl font-bold text-gray-900 dark:text-white">Menú</h1>
+                {canEdit && (
+                    <div className="flex items-center gap-2">
+                        <button
+                            onClick={() => setIsPrintModalOpen(true)}
+                            className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-gray-700 dark:text-gray-200 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-600"
+                        >
+                            <FileText className="h-4 w-4" />
+                            Generar Carta
+                        </button>
+                        <button
+                            onClick={handleRecalculateCosts}
+                            disabled={isRecalculating}
+                            className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-gray-700 dark:text-gray-200 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-600 disabled:opacity-50"
+                        >
+                            <RefreshCw className={`h-4 w-4 ${isRecalculating ? 'animate-spin' : ''}`} />
+                            Recalcular Costos
+                        </button>
+                        <button className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-gray-700 dark:text-gray-200 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-600">
+                            <Upload className="h-4 w-4" />
+                            Importar CSV
+                        </button>
+                        <button onClick={handleCreate} className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-orange-500 rounded-lg hover:bg-orange-600">
+                            <PlusCircle className="h-4 w-4" />
+                            Nuevo Producto
+                        </button>
+                    </div>
+                )}
+            </div>
+
+            <Card>
+                {/* Root Categories Tabs */}
+                <div className="border-b border-gray-200 dark:border-gray-700">
+                    <nav className="-mb-px flex space-x-6 overflow-x-auto">
+                        <button
+                            onClick={() => handleRootTabClick('all')}
+                            className={`whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm ${activeRootCategory === 'all' ? 'border-orange-500 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'}`}
+                        >
+                            Todos
+                        </button>
+                        {rootCategories.map(cat => (
+                            <button
+                                key={cat.id}
+                                onClick={() => handleRootTabClick(cat.id)}
+                                className={`whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm ${activeRootCategory === cat.id ? 'border-orange-500 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'}`}
+                            >
+                                {cat.nombre}
+                            </button>
+                        ))}
+                    </nav>
+                </div>
+
+                {/* Subcategories Chips */}
+                {subCategories.length > 0 && (
+                    <div className="flex flex-wrap gap-2 mt-4 pb-2">
+                        <button
+                            onClick={() => setActiveSubFilter(null)}
+                            className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${activeSubFilter === null
+                                ? 'bg-orange-100 text-orange-800 dark:bg-orange-900/50 dark:text-orange-200'
+                                : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'
+                                }`}
+                        >
+                            Todo en {categories.find(c => c.id === activeRootCategory)?.nombre}
+                        </button>
+                        {subCategories.map(sub => (
+                            <button
+                                key={sub.id}
+                                onClick={() => setActiveSubFilter(activeSubFilter === sub.id ? null : sub.id)}
+                                className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${activeSubFilter === sub.id
+                                    ? 'bg-orange-100 text-orange-800 dark:bg-orange-900/50 dark:text-orange-200'
+                                    : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'
+                                    }`}
+                            >
+                                {sub.nombre}
+                            </button>
+                        ))}
+                    </div>
+                )}
+
+                <div className="overflow-x-auto mt-4">
+                    <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                        <thead className="bg-gray-50 dark:bg-gray-700/50">
+                            <tr>
+                                <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Producto</th>
+                                <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Precio</th>
+                                <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Coste</th>
+                                <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Stock</th>
+                                <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Disponible</th>
+                                {canEdit && <th scope="col" className="px-6 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Acciones</th>}
+                            </tr>
+                        </thead>
+                        <tbody className="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
+                            {filteredItems.map((item) => (
+                                <tr key={item.id} className={`${!item.disponible ? 'opacity-50' : ''} ${item.is_deleted ? 'bg-gray-100 dark:bg-gray-800/60 opacity-40 italic' : ''}`}>
+                                    <td className="px-6 py-4 whitespace-nowrap">
+                                        <div className="flex items-center">
+                                            <div className="flex-shrink-0 h-10 w-10">
+                                                <img className="h-10 w-10 rounded-md object-cover" src={item.img_url || 'https://picsum.photos/seed/placeholder/40'} alt={item.nombre} />
+                                            </div>
+                                            <div className="ml-4">
+                                                <div className="text-sm font-medium text-gray-900 dark:text-white">{item.nombre}</div>
+                                                <div className="text-sm text-gray-500 dark:text-gray-400">{categories.find(c => c.id === item.category_id)?.nombre}</div>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-300">{formatCurrency(item.precio_base)}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-300">{formatCurrency(item.coste)}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm font-semibold text-gray-800 dark:text-gray-200">{item.stock_actual ?? 'Ilimitado'}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap">
+                                        <ToggleSwitch checked={item.disponible} onChange={(checked) => handleAvailabilityToggle(item, checked)} disabled={!canEdit || item.is_deleted} />
+                                    </td>
+                                    {canEdit && (
+                                        <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                                            <div className="flex items-center justify-end gap-3">
+                                                <button onClick={() => handleEdit(item)} className="text-orange-500 hover:text-orange-700 disabled:text-gray-400" disabled={item.is_deleted}><Edit className="h-4 w-4" /></button>
+                                                {item.is_deleted ? (
+                                                    <button onClick={() => handleRestore(item)} className="text-green-500 hover:text-green-700" title="Restaurar"><RotateCcw className="h-4 w-4" /></button>
+                                                ) : (
+                                                    <button onClick={() => handleDelete(item)} className="text-red-500 hover:text-red-700"><Trash2 className="h-4 w-4" /></button>
+                                                )}
+                                            </div>
+                                        </td>
+                                    )}
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+                {filteredItems.length === 0 && <div className="text-center py-12 text-gray-500">No hay ítems. Usa <strong>Nuevo producto</strong> para añadir platos.</div>}
+            </Card>
+
+            {isModalOpen && <MenuItemModal item={editingItem} categories={categories} onClose={() => setIsModalOpen(false)} onSave={handleSave} />}
+            {isPrintModalOpen && <MenuPrintModal items={allItemsForDisplay} categories={categories} onClose={() => setIsPrintModalOpen(false)} />}
+            {itemToDelete && (
+                <DeleteConfirmModal
+                    item={itemToDelete}
+                    onClose={() => setItemToDelete(null)}
+                    onConfirm={handleConfirmDelete}
+                />
+            )}
+        </div>
+    );
+};
